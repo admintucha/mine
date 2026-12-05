@@ -1,39 +1,3 @@
-// ##########################################################################################
-// RENDER SERVER — server.js (исправленная версия)
-// Исходное имя для установки: server.js
-// ##########################################################################################
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 // =====================================================
 // TUCHA MINES — сервер «Мин» для Render (Node 18+, без зависимостей)
 // Поля 3×3 / 5×5 / 7×7 / 10×10. Мины и выплаты считает только этот сервер.
@@ -54,11 +18,17 @@ const PORT = process.env.PORT || 3000;
 
 const MAX_BET = 100, MAX_WIN = 500, RTP = 0.92;
 // min/max мин для каждого размера — должно совпадать с MX_SIZES в index.html
-const SIZES = {3: {cells: 9, min: 1, max: 8}, 5: {cells: 25, min: 1, max: 24}, 7: {cells: 49, min: 2, max: 40}, 10: {cells: 100, min: 3, max: 50}};
+const SIZES = {
+  3: {cells: 9, min: 1, max: 8},
+  5: {cells: 25, min: 1, max: 24},
+  7: {cells: 49, min: 2, max: 40},
+  10: {cells: 100, min: 3, max: 50}
+};
 
 const games = new Map();      // userid -> игра (в памяти; при перезапуске все ставки возвращаются через pvp_mines_recover)
 const queues = new Map();     // userid -> цепочка запросов (один ход за раз)
 const failedCloses = [];      // выплаты, которые не дошли до таблицы — повторяем
+let ready = false;            // true после успешного pvp_mines_recover
 
 const money = v => Math.round((Number(v) || 0) * 100) / 100;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -185,6 +155,7 @@ async function cashout(uid) {
 
 async function handle(d) {
   const uid = verifyInit(d.initData), a = String(d.action || "");
+  if (!ready) throw new Error("Сервер Мин запускается. Повтори через несколько секунд.");
   const run = async () => {
     if (a === "mines_state") return state(uid);
     if (a === "mines_start") return start(uid, d);
@@ -194,26 +165,41 @@ async function handle(d) {
   };
   const prev = queues.get(uid) || Promise.resolve();
   const cur = prev.catch(() => {}).then(run);
-  queues.set(uid, cur.catch(() => {}));
+  const tail = cur.catch(() => {});
+  queues.set(uid, tail);
+  // чистим запись, когда очередь игрока опустела (без утечки памяти)
+  tail.then(() => { if (queues.get(uid) === tail) queues.delete(uid); });
   return cur;
 }
 
 // ---------- HTTP ----------
 const CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, GET, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"};
+function send(res, code, body, type) {
+  res.writeHead(code, Object.assign({"Content-Type": type || "application/json"}, CORS));
+  res.end(typeof body === "string" ? body : JSON.stringify(body));
+}
 http.createServer((req, res) => {
   if (req.method === "OPTIONS") { res.writeHead(204, CORS); return res.end(); }
-  if (req.url === "/health" || req.method === "GET") { res.writeHead(200, Object.assign({"Content-Type": "text/plain"}, CORS)); return res.end("ok"); }
-  let raw = "";
-  req.on("data", c => { raw += c; if (raw.length > 20000) req.destroy(); });
+  if (req.url === "/health" || req.method === "GET") return send(res, 200, "ok", "text/plain");
+  let raw = "", tooBig = false;
+  req.on("data", c => {
+    if (tooBig) return;
+    raw += c;
+    if (raw.length > 20000) { tooBig = true; raw = ""; send(res, 413, {status: "error", message: "Слишком большой запрос."}); req.destroy(); }
+  });
   req.on("end", async () => {
+    if (tooBig) return;
     let out;
     try { out = await handle(JSON.parse(raw || "{}")); }
     catch (e) { out = {status: "error", message: String(e && e.message || e)}; }
-    res.writeHead(200, Object.assign({"Content-Type": "application/json"}, CORS));
-    res.end(JSON.stringify(out));
+    send(res, 200, out);
   });
+  req.on("error", () => {});
 }).listen(PORT, async () => {
   console.log("Mines server on :" + PORT);
-  // Память пуста → все «открытые» ставки мертвы → вернуть их игрокам
-  for (let i = 0; i < 5; i++) { try { const r = await gas("pvp_mines_recover"); console.log("recover:", r.refunded); break; } catch (e) { console.log("recover failed:", e.message); await sleep(3000); } }
+  // Память пуста → все «открытые» ставки мертвы → вернуть их игрокам. Игра стартует только после этого.
+  while (!ready) {
+    try { const r = await gas("pvp_mines_recover"); console.log("recover:", r.refunded); ready = true; }
+    catch (e) { console.log("recover failed:", e.message); await sleep(3000); }
+  }
 });
