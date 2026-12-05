@@ -1,3 +1,39 @@
+// ##########################################################################################
+// RENDER SERVER — server.js (исправленная версия)
+// Исходное имя для установки: server.js
+// ##########################################################################################
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // =====================================================
 // TUCHA MINES — сервер «Мин» для Render (Node 18+, без зависимостей)
 // Поля 3×3 / 5×5 / 7×7 / 10×10. Мины и выплаты считает только этот сервер.
@@ -22,7 +58,6 @@ const SIZES = {3: {cells: 9, min: 1, max: 8}, 5: {cells: 25, min: 1, max: 24}, 7
 
 const games = new Map();      // userid -> игра (в памяти; при перезапуске все ставки возвращаются через pvp_mines_recover)
 const queues = new Map();     // userid -> цепочка запросов (один ход за раз)
-const replies = new Map();     // userid -> Map(request_id -> ответ), защита от двойного выполнения при повторе
 const failedCloses = [];      // выплаты, которые не дошли до таблицы — повторяем
 
 const money = v => Math.round((Number(v) || 0) * 100) / 100;
@@ -75,7 +110,6 @@ async function closeBet(betId, payout) {
   failedCloses.push({betId, payout});
   return null;
 }
-setInterval(() => { if (replies.size > 5000) replies.clear(); }, 600000);
 setInterval(async () => {
   while (failedCloses.length) {
     const f = failedCloses[0];
@@ -91,7 +125,7 @@ function mult(cells, mines, opened) {
   return Math.max(1.01, Math.floor(RTP / p * 100) / 100);
 }
 function ladder(cells, mines) { const a = []; for (let s = 1; s <= cells - mines; s++) a.push(mult(cells, mines, s)); return a; }
-function view(g) { return {game_id: g.betId, bet: g.bet, mines: g.mines, size: g.size, opened: g.opened, mult: mult(g.cells, g.mines, g.opened.length), ladder: ladder(g.cells, g.mines)}; }
+function view(g) { return {bet: g.bet, mines: g.mines, size: g.size, opened: g.opened, mult: mult(g.cells, g.mines, g.opened.length), ladder: ladder(g.cells, g.mines)}; }
 function payoutOf(g) { return Math.min(MAX_WIN, Math.floor(g.bet * mult(g.cells, g.mines, g.opened.length) * 100) / 100); }
 function placeMines(cells, mines) {
   const a = []; for (let i = 0; i < cells; i++) a.push(i);
@@ -113,13 +147,7 @@ async function start(uid, d) {
   const bet = money(d.bet);
   if (!Number.isFinite(bet) || bet < 0.01 || bet > MAX_BET) throw new Error("Ставка от $0.01 до $" + MAX_BET + ".");
   const betId = crypto.randomUUID();
-  let r;
-  try { r = await gas("pvp_mines_debit", {userid: uid, bet_id: betId, amount: bet}); }
-  catch (e) {
-    // таймаут мог означать, что таблица всё-таки списала ставку — пробуем вернуть (если не списала, это просто ошибка «ставка не найдена»)
-    if (/долго|HTTP|некорректн/i.test(e.message || "")) { try { await gas("pvp_mines_credit", {bet_id: betId, payout: bet}); } catch (e2) {} }
-    throw e;
-  }
+  const r = await gas("pvp_mines_debit", {userid: uid, bet_id: betId, amount: bet});
   const g = {betId, bet, size, cells: S.cells, mines, pos: placeMines(S.cells, mines), opened: []};
   games.set(uid, g);
   return {status: "success", balance: r.balance, active: view(g)};
@@ -164,20 +192,8 @@ async function handle(d) {
     if (a === "mines_cashout") return cashout(uid);
     throw new Error("Неизвестное действие.");
   };
-  const rid = String(d.request_id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-  const cacheable = rid && (a === "mines_start" || a === "mines_open" || a === "mines_cashout");
-  const runCached = async () => {
-    if (!cacheable) return run();
-    let m = replies.get(uid); if (!m) { m = new Map(); replies.set(uid, m); }
-    const key = a + ":" + rid;
-    if (m.has(key)) return m.get(key);
-    const out = await run();
-    m.set(key, out);
-    if (m.size > 30) m.delete(m.keys().next().value);
-    return out;
-  };
   const prev = queues.get(uid) || Promise.resolve();
-  const cur = prev.catch(() => {}).then(runCached);
+  const cur = prev.catch(() => {}).then(run);
   queues.set(uid, cur.catch(() => {}));
   return cur;
 }
