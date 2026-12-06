@@ -3,7 +3,8 @@
 // Общий раунд для всех игроков: ставки 20 с → ОДНОВРЕМЕННО стартуют главное колесо (долго, ~10,5 с)
 // и доп. рулетка (быстро, ~1,8 с) → итог.
 // Главное колесо — только выигрышные сектора (x2 / x3 / x5 / x50), 64 сектора.
-// Доп. рулетка — «✕» (проигрыш раунда), «—» (без умножения) и множители x2…x10.
+// Доп. рулетка — «—» (без умножения: ставка множится только на сектор) и множители x2…x10. Проигрыша на ней НЕТ.
+// Итог = сектор главного колеса × доп. (если «—», то × 1). Ставка проигрывает только если колесо остановилось на другом секторе.
 // Результат раунда выбирает ТОЛЬКО этот сервер (crypto.randomInt) и открывает клиентам, когда ставки закрыты.
 // Деньги проходят через мост Google Apps Script (pvp_mines_*), секрет — PVP_SECRET.
 // Code.gs менять НЕ нужно: мост pvp_mines_debit / credit / recover / balance работает как раньше.
@@ -34,12 +35,12 @@ const MAX_MULT = 50;        // потолок итогового множите�
 const MAX_BETS = 12;        // максимум нажатий-ставок от игрока за раунд (каждая — запрос в таблицу)
 const CELLS = [2, 3, 5, 50];
 // Сколько секторов каждого типа на главном колесе. ПУСТЫХ секторов нет.
-// Пропорции 15:10:6:1 (×2 = 30:20:12:2) — те же, что раньше, поэтому шансы и RTP не меняются.
-const COUNTS = {2: 30, 3: 20, 5: 12, 50: 2};
-// Доп. рулетка: шанс «✕» = LOSE_NUM / LOSE_DEN (22 из 54 — ровно столько было пустых секторов раньше).
-const LOSE_NUM = 22, LOSE_DEN = 54;
-// Если не «✕»: с вероятностью EXTRA_CHANCE выпадает множитель, иначе «—» (без умножения).
-const EXTRA_CHANCE = 0.33;
+// Шанс сектора ≈ 1/множитель, поэтому без доп. множителей выплата ≈ 95% (у x50 — меньше).
+const COUNTS = {2: 31, 3: 20, 5: 12, 50: 1};
+// Доп. рулетка: с вероятностью EXTRA_CHANCE выпадает множитель x2…x10, иначе «—» (× 1).
+// ВНИМАНИЕ: проигрыша на доп. рулетке нет, поэтому любой EXTRA_CHANCE выше ~0.015 делает игру убыточной для вас
+// (RTP > 100%). Реальный RTP по секторам печатается в логе при старте — смотри его, когда меняешь это число.
+const EXTRA_CHANCE = 0.015;
 const EXTRA_W = [[2, 60], [3, 22], [4, 10], [5, 5], [7, 2], [10, 1]];   // вес каждого множителя
 // Плавность движения (клиент считает по тем же числам)
 const IDLE = 0.4;           // «дрейф» главного колеса во время ставок (секторов в секунду)
@@ -70,25 +71,20 @@ function buildWheel() {
   return w.slice(k + Math.floor(N / 2)).concat(w.slice(0, k + Math.floor(N / 2)));
 }
 const WHEEL = buildWheel();
-// Лента доп. рулетки: ✕ (0), — (1) и множители вперемешку. Это только картинка — шансы задаёт pickExtra().
+// Лента доп. рулетки: — (1) и множители вперемешку. Это только картинка — шансы задаёт pickExtra().
 function buildReel() {
   const mults = EXTRA_W.map(x => x[0]);
   const seq = [2, 3, 2, 4, 2, 5, 3, 7, 2, 10].filter(m => mults.indexOf(m) >= 0);
   const out = [];
-  seq.forEach((m, i) => {
-    if (i % 3 === 0) out.push(m, 0, 1);
-    else if (i % 3 === 1) out.push(0, m, 1);
-    else out.push(0, 1, m);
-  });
+  seq.forEach(m => out.push(m, 1, 1));
   return out;
 }
 const REEL = buildReel();
 const M = REEL.length;
 const EXTRA_TOTAL = EXTRA_W.reduce((s, x) => s + x[1], 0);
 const EXTRA_MEAN = EXTRA_W.reduce((s, x) => s + x[0] * x[1], 0) / EXTRA_TOTAL;
-// 0 = «✕» (раунд проигран), 1 = «—», иначе множитель
+// 1 = «—» (без умножения), иначе множитель
 function pickExtra() {
-  if (crypto.randomInt(LOSE_DEN) < LOSE_NUM) return 0;
   if (crypto.randomInt(10000) >= Math.round(EXTRA_CHANCE * 10000)) return 1;
   let r = crypto.randomInt(EXTRA_TOTAL);
   for (const [m, w] of EXTRA_W) { r -= w; if (r < 0) return m; }
@@ -96,11 +92,11 @@ function pickExtra() {
 }
 // Теоретический RTP по каждому сектору (в лог при старте)
 function rtpTable() {
-  const out = {}, win = 1 - LOSE_NUM / LOSE_DEN;
+  const out = {};
   CELLS.forEach(c => {
     let e = (1 - EXTRA_CHANCE) * Math.min(MAX_MULT, c);
     EXTRA_W.forEach(([m, w]) => { e += EXTRA_CHANCE * (w / EXTRA_TOTAL) * Math.min(MAX_MULT, c * m); });
-    out["x" + c] = Math.round(COUNTS[c] / N * win * e * 1000) / 10 + "%";
+    out["x" + c] = Math.round(COUNTS[c] / N * e * 1000) / 10 + "%";
   });
   return out;
 }
@@ -193,8 +189,8 @@ setInterval(async () => {
 function newRound() {
   const S = Date.now();
   const seg = crypto.randomInt(N), type = WHEEL[seg];
-  const extra = pickExtra();                                              // 0 = ✕, 1 = —, иначе множитель
-  const mult = extra === 0 ? 0 : Math.min(MAX_MULT, type * extra);
+  const extra = pickExtra();                                              // 1 = —, иначе множитель
+  const mult = Math.min(MAX_MULT, type * extra);
   const m = plan(prevMain, IDLE, seg, N, MAIN_TRAVEL, 0.7);
   const spots = [];
   REEL.forEach((v, i) => { if (v === extra) spots.push(i); });
@@ -230,7 +226,7 @@ function settle(r) {
     let u = byUser.get(b.uid);
     if (!u) { u = {uid: b.uid, bets: [], total: 0}; byUser.set(b.uid, u); }
     u.bets.push(b);
-    if (b.cell === r.type) u.total += Math.floor(b.amount * r.mult * 100) / 100;   // при «✕» mult = 0 → выплата 0
+    if (b.cell === r.type) u.total += Math.floor(b.amount * r.mult * 100) / 100;   // выигрывают ставки на выпавший сектор
   });
   history.push({t: r.type, e: r.extra, m: r.mult});
   if (history.length > 40) history.shift();
