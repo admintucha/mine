@@ -1,7 +1,9 @@
 // =====================================================
-// TUCHA MINES — сервер «Мин» для Render (Node 18+, без зависимостей)
-// Поля 3×3 / 5×5 / 7×7 / 10×10. Мины и выплаты считает только этот сервер.
+// TUCHA — сервер «МЕГА КОЛЕСО» для Render (Node 18+, без зависимостей)
+// Общий раунд для всех игроков: ставки 15 с → вращение колеса → слот доп. множителя → итог.
+// Результат раунда выбирает ТОЛЬКО этот сервер (crypto.randomInt) и открывает клиентам по ходу раунда.
 // Деньги проходят через мост Google Apps Script (pvp_mines_*), секрет — PVP_SECRET.
+// Code.gs менять НЕ нужно: мост pvp_mines_debit / credit / recover / balance работает как раньше.
 //
 // Render → Environment:
 //   TELEGRAM_BOT_TOKEN, GAS_URL (адрес /exec твоего Apps Script), PVP_SECRET
@@ -16,22 +18,74 @@ const GAS = process.env.GAS_URL || "";
 const SECRET = process.env.PVP_SECRET || "";
 const PORT = process.env.PORT || 3000;
 
-const MAX_BET = 100, MAX_WIN = 500, RTP = 0.92;
-// min/max мин для каждого размера — должно совпадать с MX_SIZES в index.html
-const SIZES = {
-  3: {cells: 9, min: 1, max: 8},
-  5: {cells: 25, min: 1, max: 24},
-  7: {cells: 49, min: 2, max: 40},
-  10: {cells: 100, min: 3, max: 50}
-};
+// ---------- НАСТРОЙКИ ИГРЫ (всё, что можно крутить, — здесь) ----------
+const BET_MS = 15000;       // приём ставок
+const SPIN_MS = 6500;       // вращение колеса
+const EXTRA_MS = 3500;      // слот доп. множителя (только если выпал выигрышный сектор)
+const RESULT_MS = 4500;     // показ итога
+const MIN_BET = 0.01;
+const MAX_BET_CELL = 10;    // максимум суммарно на один сектор за раунд ($10 × x50 = $500)
+const MAX_WIN = 500;        // максимум выплаты одному игроку за раунд (совпадает с мостом Code.gs)
+const MAX_MULT = 50;        // потолок итогового множителя (сектор × доп.)
+const MAX_BETS = 12;        // максимум нажатий-ставок от игрока за раунд (каждая — запрос в таблицу)
+const CELLS = [2, 3, 5, 50];
+// Сколько секторов каждого типа на колесе из 54 (0 = пустой сектор «✕», выигрыша нет).
+const COUNTS = {2: 15, 3: 10, 5: 6, 50: 1, 0: 22};
+// Доп. множитель: с вероятностью EXTRA_CHANCE на выигрышном секторе выпадает один из множителей.
+const EXTRA_CHANCE = 0.33;  // 67% — «—» (без умножения)
+const EXTRA_W = [[2, 60], [3, 22], [4, 10], [5, 5], [7, 2], [10, 1]];   // вес каждого множителя
+const IDLE = 0.4;           // скорость «дрейфа» колеса во время ставок (секторов в секунду)
 
-const games = new Map();      // userid -> игра (в памяти; при перезапуске все ставки возвращаются через pvp_mines_recover)
-const queues = new Map();     // userid -> цепочка запросов (один ход за раз)
-const failedCloses = [];      // выплаты, которые не дошли до таблицы — повторяем
-let ready = false;            // true после успешного pvp_mines_recover
+const N = Object.values(COUNTS).reduce((a, b) => a + b, 0);
+if (N !== 54) throw new Error("COUNTS должны давать 54 сектора, сейчас " + N);
 
 const money = v => Math.round((Number(v) || 0) * 100) / 100;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- Колесо ----------
+function buildWheel() {
+  const w = new Array(N).fill(null);
+  const put = (type, count, off) => {
+    for (let i = 0; i < count; i++) {
+      let p = Math.floor(i * N / count + off) % N;
+      while (w[p] !== null) p = (p + 1) % N;
+      w[p] = type;
+    }
+  };
+  put(50, COUNTS[50], 27); put(5, COUNTS[5], 4); put(3, COUNTS[3], 2); put(0, COUNTS[0], 1);
+  for (let i = 0; i < N; i++) if (w[i] === null) w[i] = 2;
+  return w;
+}
+const WHEEL = buildWheel();
+const EXTRA_TOTAL = EXTRA_W.reduce((s, x) => s + x[1], 0);
+const EXTRA_MEAN = EXTRA_W.reduce((s, x) => s + x[0] * x[1], 0) / EXTRA_TOTAL;
+function pickExtra() {
+  if (crypto.randomInt(10000) >= Math.round(EXTRA_CHANCE * 10000)) return 1;
+  let r = crypto.randomInt(EXTRA_TOTAL);
+  for (const [m, w] of EXTRA_W) { r -= w; if (r < 0) return m; }
+  return EXTRA_W[0][0];
+}
+// Теоретический RTP по каждому сектору (в лог при старте)
+function rtpTable() {
+  const out = {};
+  CELLS.forEach(c => {
+    let e = 0;
+    e += (1 - EXTRA_CHANCE) * Math.min(MAX_MULT, c);
+    EXTRA_W.forEach(([m, w]) => { e += EXTRA_CHANCE * (w / EXTRA_TOTAL) * Math.min(MAX_MULT, c * m); });
+    out["x" + c] = Math.round(COUNTS[c] / N * e * 1000) / 10 + "%";
+  });
+  return out;
+}
+
+// ---------- Состояние ----------
+const queues = new Map();     // userid -> цепочка запросов (один запрос игрока за раз)
+const failedCloses = [];      // выплаты, которые не дошли до таблицы — повторяем
+const creditQueue = [];       // задания на выплату
+let running = 0;
+let ready = false;            // true после успешного pvp_mines_recover
+let cur = null;               // текущий раунд
+let prevEnd = 0;              // где остановилось колесо в прошлом раунде (в секторах, mod N)
+const history = [];           // последние итоги {t: тип сектора, m: итоговый множитель}
 
 // ---------- Telegram initData ----------
 function verifyInit(initData) {
@@ -47,12 +101,17 @@ function verifyInit(initData) {
   if (Date.now() / 1000 - Number(p.get("auth_date") || 0) > 86400) throw new Error("Данные Telegram устарели. Перезапусти игру.");
   let user = {}; try { user = JSON.parse(p.get("user") || "{}"); } catch (e) {}
   if (!user.id) throw new Error("Нет ID игрока.");
-  return String(user.id);
+  const photo = String(user.photo_url || "");
+  return {
+    id: String(user.id),
+    name: String(user.username || user.first_name || "Игрок").slice(0, 16),
+    photo: /^https:\/\/[^\s"'<>]{1,280}$/.test(photo) ? photo : ""
+  };
 }
 
 // ---------- Мост к Google Apps Script ----------
 async function gas(action, body) {
-  if (!GAS || !SECRET) throw new Error("Сервер Мин не настроен: проверь GAS_URL и PVP_SECRET в Render.");
+  if (!GAS || !SECRET) throw new Error("Сервер не настроен: проверь GAS_URL и PVP_SECRET в Render.");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -75,6 +134,7 @@ async function gas(action, body) {
     clearTimeout(timer);
   }
 }
+// Закрыть ставку выплатой payout (0 = проигрыш). Возвращает ответ таблицы или null (тогда повторим позже).
 async function closeBet(betId, payout) {
   for (let i = 0; i < 3; i++) { try { return await gas("pvp_mines_credit", {bet_id: betId, payout}); } catch (e) { await sleep(500); } }
   failedCloses.push({betId, payout});
@@ -87,89 +147,152 @@ setInterval(async () => {
   }
 }, 30000);
 
-// ---------- Математика ----------
-function mult(cells, mines, opened) {
-  if (opened < 1) return 1;
-  let p = 1;
-  for (let j = 0; j < opened; j++) p *= (cells - mines - j) / (cells - j);
-  return Math.max(1.01, Math.floor(RTP / p * 100) / 100);
+// ---------- Раунды ----------
+function newRound() {
+  const S = Date.now();
+  const seg = crypto.randomInt(N), type = WHEEL[seg];
+  const extra = type > 0 ? pickExtra() : 1;
+  const mult = type > 0 ? Math.min(MAX_MULT, type * extra) : 0;
+  const pos0 = prevEnd;
+  const posSpinStart = pos0 + IDLE * BET_MS / 1000;
+  const target = seg + (crypto.randomInt(1000) / 1000 - 0.5) * 0.7;      // остановка не строго по центру сектора
+  const k = Math.ceil((posSpinStart + N * 4 - target) / N);
+  const posEnd = target + k * N;
+  prevEnd = ((posEnd % N) + N) % N;
+  const betEnd = S + BET_MS, spinEnd = betEnd + SPIN_MS, extraEnd = spinEnd + (type > 0 ? EXTRA_MS : 0);
+  return {
+    id: crypto.randomBytes(5).toString("hex"), S, betEnd, spinEnd, extraEnd, endAt: extraEnd + RESULT_MS,
+    seg, type, extra, mult, pos0, posSpinStart, posEnd,
+    bets: [], pending: 0, settled: false, results: {}
+  };
 }
-function ladder(cells, mines) { const a = []; for (let s = 1; s <= cells - mines; s++) a.push(mult(cells, mines, s)); return a; }
-function view(g) { return {bet: g.bet, mines: g.mines, size: g.size, opened: g.opened, mult: mult(g.cells, g.mines, g.opened.length), ladder: ladder(g.cells, g.mines)}; }
-function payoutOf(g) { return Math.min(MAX_WIN, Math.floor(g.bet * mult(g.cells, g.mines, g.opened.length) * 100) / 100); }
-function placeMines(cells, mines) {
-  const a = []; for (let i = 0; i < cells; i++) a.push(i);
-  for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; }
-  return a.slice(0, mines).sort((x, y) => x - y);
+function pump() {
+  while (running < 3 && creditQueue.length) {
+    running++;
+    const job = creditQueue.shift();
+    job().catch(() => {}).finally(() => { running--; pump(); });
+  }
 }
+async function creditUser(r, u, payout) {
+  const first = await closeBet(u.bets[0].betId, payout);
+  const res = r.results[u.uid];
+  res.balance = first && first.balance !== undefined ? first.balance : null;
+  res.done = true;                                           // баланс уже известен, остальные ставки закрываем в фоне
+  for (let i = 1; i < u.bets.length; i++) await closeBet(u.bets[i].betId, 0);
+}
+function settle(r) {
+  r.settled = true;
+  const byUser = new Map();
+  r.bets.forEach(b => {
+    let u = byUser.get(b.uid);
+    if (!u) { u = {uid: b.uid, bets: [], total: 0}; byUser.set(b.uid, u); }
+    u.bets.push(b);
+    if (b.cell === r.type) u.total += Math.floor(b.amount * r.mult * 100) / 100;
+  });
+  history.push({t: r.type, m: r.mult});
+  if (history.length > 40) history.shift();
+  for (const u of byUser.values()) {
+    const payout = Math.min(MAX_WIN, money(u.total));
+    r.results[u.uid] = {payout, balance: null, done: false};
+    creditQueue.push(() => creditUser(r, u, payout));
+  }
+  pump();
+}
+setInterval(() => {
+  if (!ready) return;
+  if (!cur) { cur = newRound(); return; }
+  const now = Date.now();
+  // ждём, пока дойдут все списания ставок (но не дольше 17 с)
+  if (!cur.settled && now >= cur.extraEnd && (cur.pending === 0 || now > cur.extraEnd + 17000)) settle(cur);
+  if (cur.settled && now >= cur.endAt) cur = newRound();
+}, 200);
 
 // ---------- Действия ----------
-async function state(uid) {
-  const b = await gas("pvp_mines_balance", {userid: uid}), g = games.get(uid);
-  return {status: "success", balance: b.balance, max_bet: MAX_BET, max_win: MAX_WIN, enabled: b.enabled, active: g ? view(g) : null};
+function boardOf(r, uid) {
+  const out = {};
+  CELLS.forEach(c => { out[c] = {sum: 0, count: 0, rows: []}; });
+  const m = new Map();
+  r.bets.forEach(b => {
+    const k = b.cell + "|" + b.uid;
+    let x = m.get(k);
+    if (!x) { x = {cell: b.cell, u: b.uid, n: b.name, p: b.photo, a: 0}; m.set(k, x); }
+    x.a = money(x.a + b.amount);
+  });
+  m.forEach(x => {
+    const o = out[x.cell];
+    o.sum = money(o.sum + x.a); o.count++;
+    o.rows.push({n: x.n, p: x.p, a: x.a, me: x.u === uid});
+  });
+  CELLS.forEach(c => {
+    const o = out[c];
+    o.rows.sort((a, b) => (b.me - a.me) || (b.a - a.a));
+    o.more = Math.max(0, o.rows.length - 8);
+    o.rows = o.rows.slice(0, 8);
+  });
+  return out;
 }
-async function start(uid, d) {
-  if (games.has(uid)) throw new Error("У тебя уже есть начатая игра.");
-  const size = Math.floor(Number(d.size) || 5), S = SIZES[size];
-  if (!S) throw new Error("Неизвестный размер поля.");
-  const mines = Math.floor(Number(d.mines));
-  if (!Number.isFinite(mines) || mines < S.min || mines > S.max) throw new Error("Для поля " + size + "×" + size + " мин от " + S.min + " до " + S.max + ".");
-  const bet = money(d.bet);
-  if (!Number.isFinite(bet) || bet < 0.01 || bet > MAX_BET) throw new Error("Ставка от $0.01 до $" + MAX_BET + ".");
-  const betId = crypto.randomUUID();
-  const r = await gas("pvp_mines_debit", {userid: uid, bet_id: betId, amount: bet});
-  const g = {betId, bet, size, cells: S.cells, mines, pos: placeMines(S.cells, mines), opened: []};
-  games.set(uid, g);
-  return {status: "success", balance: r.balance, active: view(g)};
+async function state(user, d) {
+  const r = cur;
+  if (!r) throw new Error("Сервер запускается. Повтори через несколько секунд.");
+  const now = Date.now();
+  const rd = {id: r.id, S: r.S, betEnd: r.betEnd, spinEnd: r.spinEnd, extraEnd: r.extraEnd, endAt: r.endAt, pos0: r.pos0, idle: IDLE};
+  // результат открываем только по ходу раунда
+  if (now >= r.betEnd) { rd.seg = r.seg; rd.type = r.type; rd.pss = r.posSpinStart; rd.posEnd = r.posEnd; }
+  if (now >= r.spinEnd) rd.extra = r.extra;
+  if (now >= r.extraEnd) rd.mult = r.mult;
+  const mine = {};
+  r.bets.forEach(b => { if (b.uid === user.id) mine[b.cell] = money((mine[b.cell] || 0) + b.amount); });
+  const out = {
+    status: "success", now,
+    cfg: {wheel: WHEEL, cells: CELLS, max_bet: MAX_BET_CELL, min_bet: MIN_BET, max_win: MAX_WIN, extra: [1].concat(EXTRA_W.map(x => x[0]))},
+    round: rd, board: boardOf(r, user.id), mine,
+    me: now >= r.extraEnd && r.results[user.id] ? r.results[user.id] : null,
+    history
+  };
+  if (d.init) { const b = await gas("pvp_mines_balance", {userid: user.id}); out.balance = b.balance; out.enabled = b.enabled; }
+  return out;
 }
-async function finish(uid, g) {
-  const payout = payoutOf(g), m = mult(g.cells, g.mines, g.opened.length);
-  const r = await gas("pvp_mines_credit", {bet_id: g.betId, payout});   // если таблица не ответила — игра остаётся, можно повторить
-  games.delete(uid);
-  return {payout, mult: m, balance: r.balance};
-}
-async function open(uid, d) {
-  const g = games.get(uid); if (!g) throw new Error("Нет активной игры.");
+async function bet(user, d) {
+  const r = cur;
+  if (!r || r.settled) throw new Error("Раунд завершается. Подожди новый.");
+  if (Date.now() >= r.betEnd - 300) throw new Error("Приём ставок закрыт. Ставка в следующем раунде.");
   const cell = Number(d.cell);
-  if (!Number.isInteger(cell) || cell < 0 || cell >= g.cells) throw new Error("Некорректная клетка.");
-  if (g.opened.includes(cell)) return {status: "success", repeat: true, safe: true, cell, active: view(g)};
-  if (g.pos.includes(cell)) {
-    games.delete(uid);
-    await closeBet(g.betId, 0);
-    return {status: "success", boom: true, cell, mines: g.pos, active: null};
+  if (CELLS.indexOf(cell) < 0) throw new Error("Неизвестный сектор.");
+  const amount = money(d.amount);
+  if (!Number.isFinite(amount) || amount < MIN_BET) throw new Error("Минимальная ставка $" + MIN_BET.toFixed(2) + ".");
+  const mineAll = r.bets.filter(b => b.uid === user.id);
+  if (mineAll.length >= MAX_BETS) throw new Error("Слишком много ставок в раунде. Лимит " + MAX_BETS + ".");
+  const onCell = money(mineAll.filter(b => b.cell === cell).reduce((s, b) => s + b.amount, 0));
+  if (onCell + amount > MAX_BET_CELL + 1e-9) throw new Error("Максимум $" + MAX_BET_CELL + " на один сектор. Уже стоит $" + onCell.toFixed(2) + ".");
+  const betId = crypto.randomUUID();
+  r.pending++;
+  let res;
+  try { res = await gas("pvp_mines_debit", {userid: user.id, bet_id: betId, amount}); }
+  finally { r.pending--; }
+  if (r.settled) {                                  // раунд закончился, пока шло списание — возвращаем деньги
+    const back = await closeBet(betId, amount);
+    throw new Error("Раунд уже закончился, ставка возвращена." + (back ? "" : " Деньги вернутся в течение минуты."));
   }
-  g.opened.push(cell);
-  if (g.opened.length >= g.cells - g.mines || g.bet * mult(g.cells, g.mines, g.opened.length) >= MAX_WIN) {
-    let w;
-    try { w = await finish(uid, g); } catch (e) { g.opened.pop(); throw e; }
-    return {status: "success", safe: true, finished: true, cell, payout: w.payout, mult: w.mult, balance: w.balance, mines: g.pos, active: null};
-  }
-  return {status: "success", safe: true, cell, active: view(g)};
-}
-async function cashout(uid) {
-  const g = games.get(uid); if (!g) throw new Error("Нет активной игры.");
-  if (g.opened.length < 1) throw new Error("Сначала открой хотя бы одну клетку.");
-  const w = await finish(uid, g);
-  return {status: "success", payout: w.payout, mult: w.mult, balance: w.balance, mines: g.pos, active: null};
+  r.bets.push({betId, uid: user.id, name: user.name, photo: user.photo, cell, amount});
+  const mine = {};
+  r.bets.forEach(b => { if (b.uid === user.id) mine[b.cell] = money((mine[b.cell] || 0) + b.amount); });
+  return {status: "success", balance: res.balance, mine, round_id: r.id};
 }
 
 async function handle(d) {
-  const uid = verifyInit(d.initData), a = String(d.action || "");
-  if (!ready) throw new Error("Сервер Мин запускается. Повтори через несколько секунд.");
+  const user = verifyInit(d.initData), a = String(d.action || "");
+  if (!ready) throw new Error("Сервер запускается. Повтори через несколько секунд.");
   const run = async () => {
-    if (a === "mines_state") return state(uid);
-    if (a === "mines_start") return start(uid, d);
-    if (a === "mines_open") return open(uid, d);
-    if (a === "mines_cashout") return cashout(uid);
+    if (a === "wheel_state") return state(user, d);
+    if (a === "wheel_bet") return bet(user, d);
     throw new Error("Неизвестное действие.");
   };
-  const prev = queues.get(uid) || Promise.resolve();
-  const cur = prev.catch(() => {}).then(run);
-  const tail = cur.catch(() => {});
-  queues.set(uid, tail);
-  // чистим запись, когда очередь игрока опустела (без утечки памяти)
-  tail.then(() => { if (queues.get(uid) === tail) queues.delete(uid); });
-  return cur;
+  const prev = queues.get(user.id) || Promise.resolve();
+  const curP = prev.catch(() => {}).then(run);
+  const tail = curP.catch(() => {});
+  queues.set(user.id, tail);
+  tail.then(() => { if (queues.get(user.id) === tail) queues.delete(user.id); });
+  return curP;
 }
 
 // ---------- HTTP ----------
@@ -196,7 +319,7 @@ http.createServer((req, res) => {
   });
   req.on("error", () => {});
 }).listen(PORT, async () => {
-  console.log("Mines server on :" + PORT);
+  console.log("Wheel server on :" + PORT, "RTP по секторам:", JSON.stringify(rtpTable()), "ср. доп. множитель:", EXTRA_MEAN.toFixed(2));
   // Память пуста → все «открытые» ставки мертвы → вернуть их игрокам. Игра стартует только после этого.
   while (!ready) {
     try { const r = await gas("pvp_mines_recover"); console.log("recover:", r.refunded); ready = true; }
