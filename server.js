@@ -30,18 +30,22 @@ function ladder(mines, size) {
 const view = g => ({ game_id: g.id, bet: g.bet, mines: g.mineCount, size: g.size, opened: g.opened, mult: g.mult, ladder: g.ladder });
 
 async function finish(uid, g, payout) {
+  g.end = payout; // исход зафиксирован, даже если таблица сейчас не ответит
   const d = await gas("pvp_mines_credit", { bet_id: g.id, payout }); // повтор не платит дважды
   games.delete(uid);
-  return { status: "success", payout, mult: g.mult, mines: [...g.field], balance: d.balance };
+  return { status: "success", payout, boom: payout === 0, finished: true, mult: g.mult, mines: [...g.field], balance: d.balance };
 }
 async function handle(uid, q) {
   const g = games.get(uid);
   if (q.action === "mines_state") {
+    if (g && g.end !== undefined) await finish(uid, g, g.end);
     const d = await gas("pvp_mines_balance", { userid: uid });
-    return { status: "success", balance: d.balance, max_bet: MAX_BET, active: g ? view(g) : null };
+    const cur = games.get(uid);
+    return { status: "success", balance: d.balance, max_bet: MAX_BET, active: cur ? view(cur) : null };
   }
   if (q.action === "mines_start") {
-    if (g) throw new Error("У тебя уже есть начатая игра.");
+    if (g && g.end !== undefined) await finish(uid, g, g.end);
+    if (games.has(uid)) throw new Error("У тебя уже есть начатая игра.");
     const bet = money(q.bet), size = Number(q.size) || 5, m = Number(q.mines), lim = SIZES[size];
     if (!lim || !Number.isInteger(m) || m < lim[0] || m > lim[1]) throw new Error("Неверное поле или количество мин.");
     if (!(bet >= 0.01 && bet <= MAX_BET)) throw new Error("Ставка от $0.01 до $" + MAX_BET + ".");
@@ -54,13 +58,14 @@ async function handle(uid, q) {
     return { status: "success", balance: d.balance, active: view(ng) };
   }
   if (!g) throw new Error("Нет активной игры.");
+  if (g.end !== undefined) return finish(uid, g, g.end);
   if (q.action === "mines_open") {
     const c = Number(q.cell);
     if (!Number.isInteger(c) || c < 0 || c >= g.size * g.size) throw new Error("Неверная клетка.");
-    if (g.field.has(c) && !g.opened.includes(c)) { g.mult = 0; return { ...(await finish(uid, g, 0)), boom: true }; }
+    if (g.field.has(c)) { g.mult = 0; return finish(uid, g, 0); }
     if (!g.opened.includes(c)) { g.opened.push(c); g.mult = g.ladder[g.opened.length - 1]; }
     const win = money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100) / 100));
-    if (g.opened.length >= g.ladder.length || win >= MAX_WIN) return { ...(await finish(uid, g, win)), finished: true };
+    if (g.opened.length >= g.ladder.length || win >= MAX_WIN) return finish(uid, g, win);
     return { status: "success", boom: false, active: view(g) };
   }
   if (q.action === "mines_cashout") {
