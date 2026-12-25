@@ -64,13 +64,13 @@ async function handle(uid, q) {
     if (!Number.isInteger(c) || c < 0 || c >= g.size * g.size) throw new Error("Неверная клетка.");
     if (g.field.has(c)) { g.mult = 0; return finish(uid, g, 0); }
     if (!g.opened.includes(c)) { g.opened.push(c); g.mult = g.ladder[g.opened.length - 1]; }
-    const win = money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100) / 100));
+    const win = money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100 + 1e-6) / 100));
     if (g.opened.length >= g.ladder.length || win >= MAX_WIN) return finish(uid, g, win);
     return { status: "success", boom: false, active: view(g) };
   }
   if (q.action === "mines_cashout") {
     if (!g.opened.length) throw new Error("Сначала открой клетку.");
-    return finish(uid, g, money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100) / 100)));
+    return finish(uid, g, money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100 + 1e-6) / 100)));
   }
   throw new Error("Неизвестное действие.");
 }
