@@ -64,13 +64,13 @@ async function handle(uid, q) {
     if (!Number.isInteger(c) || c < 0 || c >= g.size * g.size) throw new Error("Неверная клетка.");
     if (g.field.has(c)) { g.mult = 0; return finish(uid, g, 0); }
     if (!g.opened.includes(c)) { g.opened.push(c); g.mult = g.ladder[g.opened.length - 1]; }
-    const win = money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100 + 1e-6) / 100));
+    const win = money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100) / 100));
     if (g.opened.length >= g.ladder.length || win >= MAX_WIN) return finish(uid, g, win);
     return { status: "success", boom: false, active: view(g) };
   }
   if (q.action === "mines_cashout") {
     if (!g.opened.length) throw new Error("Сначала открой клетку.");
-    return finish(uid, g, money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100 + 1e-6) / 100)));
+    return finish(uid, g, money(Math.min(MAX_WIN, Math.floor(g.bet * g.mult * 100) / 100)));
   }
   throw new Error("Неизвестное действие.");
 }
@@ -93,13 +93,15 @@ const server = http.createServer((req, res) => {
   req.on("data", c => { body += c; if (body.length > 10000) req.destroy(); });
   req.on("end", async () => {
     let out;
-    try { const q = JSON.parse(body); out = await run(auth(q.initData), q); }
+    try { await ready; const q = JSON.parse(body); out = await run(auth(q.initData), q); }
     catch (e) { out = { status: "error", message: e.message }; }
     res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(out));
   });
 });
 // После перезапуска возвращаем незакрытые ставки, потом принимаем игроков.
+let markReady; const ready = new Promise(r => { markReady = r; });
+server.listen(process.env.PORT || 3000, () => console.log("Mines server on"));
 (async () => {
   try { console.log("refunded", (await gas("pvp_mines_recover", {})).refunded); } catch (e) { console.error("recover:", e.message); }
-  server.listen(process.env.PORT || 3000, () => console.log("Mines server on"));
+  markReady();
 })();
